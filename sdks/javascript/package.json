@@ -1,0 +1,1 @@
+{"description":"CondenseVideo API client — preview-first video compression, no dependencies","engines":{"node":">=18"},"exports":"./index.mjs","license":"MIT","main":"index.mjs","name":"condensevideo","type":"module","version":"0.1.0"}

@@ -1,0 +1,224 @@
+name: "CondenseVideo — compress video"
+description: >-
+  Compress a video in CI with the CondenseVideo API: signed upload, free
+  preview, full render (spends credits), poll, download. Preview-only mode
+  spends nothing.
+author: "CondenseVideo"
+branding:
+  icon: "film"
+  color: "purple"
+
+inputs:
+  api-key:
+    description: >-
+      CondenseVideo API key (cv_live_...). Pass a secret, e.g.
+      ${{ secrets.CONDENSEVIDEO_API_KEY }}. Mint it with scopes jobs:create,
+      jobs:read, jobs:spend and jobs:download; a default key (create+read)
+      cannot start the full render or download.
+    required: true
+  input-file:
+    description: "Path to the video to compress (max 5 GiB)."
+    required: true
+  output-file:
+    description: "Where to write the compressed file."
+    required: false
+    default: "compressed.mp4"
+  target-size-mb:
+    description: >-
+      Optional target size for the full render, e.g. 20 (Discord) or 25
+      (email). Any target charges the 1.45x target-size credit multiplier.
+      Leave empty to compress by profile/quality.
+    required: false
+    default: ""
+  profile:
+    description: "balanced or small (HEVC), compatible (H.264), or av1."
+    required: false
+    default: "balanced"
+  output-format:
+    description: "mp4, webm, gif or mp3."
+    required: false
+    default: "mp4"
+  quality-mode:
+    description: "fast or quality."
+    required: false
+    default: "quality"
+  tool-slug:
+    description: "CondenseVideo tool slug."
+    required: false
+    default: "compress-mp4"
+  preview-only:
+    description: >-
+      "true" stops after the free preview and spends no credits (no output
+      file is downloaded). Use it to smoke-test the integration.
+    required: false
+    default: "false"
+  api-base:
+    description: "API base URL."
+    required: false
+    default: "https://condensevideo.com"
+  poll-timeout-seconds:
+    description: "Give up polling a job after this many seconds."
+    required: false
+    default: "1800"
+
+outputs:
+  job-id:
+    description: "CondenseVideo job id."
+    value: ${{ steps.compress.outputs.job-id }}
+  status:
+    description: "Final job status (preview_complete or complete)."
+    value: ${{ steps.compress.outputs.status }}
+  output-file:
+    description: "Path of the downloaded compressed file (empty in preview-only mode)."
+    value: ${{ steps.compress.outputs.output-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compress with CondenseVideo
+      id: compress
+      shell: bash
+      env:
+        CONDENSEVIDEO_API_KEY: ${{ inputs.api-key }}
+        CV_INPUT_FILE: ${{ inputs.input-file }}
+        CV_OUTPUT_FILE: ${{ inputs.output-file }}
+        CV_TARGET_SIZE_MB: ${{ inputs.target-size-mb }}
+        CV_PROFILE: ${{ inputs.profile }}
+        CV_OUTPUT_FORMAT: ${{ inputs.output-format }}
+        CV_QUALITY_MODE: ${{ inputs.quality-mode }}
+        CV_TOOL_SLUG: ${{ inputs.tool-slug }}
+        CV_PREVIEW_ONLY: ${{ inputs.preview-only }}
+        CV_API_BASE: ${{ inputs.api-base }}
+        CV_POLL_TIMEOUT: ${{ inputs.poll-timeout-seconds }}
+      run: |
+        python3 - <<'PYEOF'
+        """CondenseVideo CI compression: stdlib only, no SDK install needed.
+
+        Flow: POST /api/uploads/create -> PUT bytes with all upload.headers ->
+        POST /api/uploads/complete -> POST start-preview (free) -> poll ->
+        POST start-full (spends credits) -> poll -> POST download-url -> GET file.
+        The API key comes from the environment and is never printed; signed
+        upload/download URLs are never printed either.
+        """
+        import json
+        import mimetypes
+        import os
+        import sys
+        import time
+        import urllib.error
+        import urllib.request
+        from pathlib import Path
+
+        BASE = os.environ.get("CV_API_BASE", "https://condensevideo.com").rstrip("/")
+        KEY = os.environ.get("CONDENSEVIDEO_API_KEY", "")
+        if not KEY:
+            sys.exit("::error::CONDENSEVIDEO_API_KEY is empty. Pass api-key from a secret.")
+        # Register the key for log masking even if it was passed some other way.
+        print(f"::add-mask::{KEY}")
+
+        src = Path(os.environ["CV_INPUT_FILE"])
+        if not src.is_file():
+            sys.exit(f"::error::input-file not found: {src}")
+        size = src.stat().st_size
+        if size < 1 or size > 5368709120:
+            sys.exit(f"::error::input-file is {size} bytes; API accepts 1..5368709120 (5 GiB).")
+
+        content_type = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
+        # Canonical types the API expects per extension.
+        canonical = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+                     ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".gif": "image/gif"}
+        content_type = canonical.get(src.suffix.lower(), content_type)
+
+        options = {
+            "profile": os.environ.get("CV_PROFILE", "balanced"),
+            "output_format": os.environ.get("CV_OUTPUT_FORMAT", "mp4"),
+            "quality_mode": os.environ.get("CV_QUALITY_MODE", "quality"),
+        }
+        target = os.environ.get("CV_TARGET_SIZE_MB", "").strip()
+        full_options = dict(options)
+        if target:
+            full_options["target_size_mb"] = float(target)
+        preview_only = os.environ.get("CV_PREVIEW_ONLY", "false").strip().lower() == "true"
+        poll_timeout = int(os.environ.get("CV_POLL_TIMEOUT", "1800"))
+
+
+        def api(path, method="GET", body=None):
+            req = urllib.request.Request(
+                BASE + path, method=method,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return json.loads(resp.read().decode() or "{}")
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode(errors="replace")[:500]
+                hint = {
+                    402: "insufficient credits; top up before retrying start-full",
+                    403: "key lacks a scope (start-full needs jobs:spend, download-url needs jobs:download)",
+                    429: f"rate/cooldown limit; honour Retry-After: {e.headers.get('Retry-After')}",
+                }.get(e.code, "")
+                sys.exit(f"::error::CondenseVideo {method} {path} -> {e.code}: {detail} {hint}".strip())
+
+
+        def poll(job_id, done_statuses):
+            deadline = time.time() + poll_timeout
+            while time.time() < deadline:
+                status = api(f"/api/jobs/{job_id}")["job"]["status"]
+                print(f"job {job_id}: {status}")
+                if status in done_statuses:
+                    return status
+                if status in ("failed", "upload_failed"):
+                    sys.exit(f"::error::job {job_id} ended with status {status}")
+                time.sleep(5)
+            sys.exit(f"::error::timed out after {poll_timeout}s polling job {job_id}")
+
+
+        def set_output(name, value):
+            out = os.environ.get("GITHUB_OUTPUT")
+            if out:
+                with open(out, "a", encoding="utf-8") as fh:
+                    fh.write(f"{name}={value}\n")
+
+
+        created = api("/api/uploads/create", "POST", {
+            "filename": src.name, "content_type": content_type, "size_bytes": size,
+            "tool_slug": os.environ.get("CV_TOOL_SLUG", "compress-mp4"),
+            "options": full_options,
+        })
+        job_id = created["job"]["id"]
+        upload = created["upload"]
+        set_output("job-id", job_id)
+        print(f"created job {job_id}; uploading {size} bytes")
+
+        put = urllib.request.Request(upload["url"], method="PUT", data=src.read_bytes(),
+                                     headers=dict(upload.get("headers") or {}))
+        try:
+            with urllib.request.urlopen(put, timeout=3600) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            sys.exit(f"::error::signed upload PUT -> {e.code} (expired URL or header mismatch; re-run)")
+
+        completed = api("/api/uploads/complete", "POST", {"job_id": job_id})
+        print(f"upload complete; estimate: {json.dumps(completed.get('estimate'))}")
+
+        api(f"/api/jobs/{job_id}/start-preview", "POST", {"options": options})  # free, no target
+        status = poll(job_id, {"preview_complete", "complete"})
+        if preview_only:
+            set_output("status", status)
+            set_output("output-file", "")
+            print("preview-only: stopping before start-full; no credits spent.")
+            sys.exit(0)
+
+        api(f"/api/jobs/{job_id}/start-full", "POST", {"options": full_options})  # spends credits
+        status = poll(job_id, {"complete"})
+
+        download = api(f"/api/jobs/{job_id}/download-url", "POST", {})
+        dest = Path(os.environ.get("CV_OUTPUT_FILE", "compressed.mp4"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(download["download_url"], timeout=3600) as resp:
+            dest.write_bytes(resp.read())
+        set_output("status", status)
+        set_output("output-file", str(dest))
+        print(f"done: {src} ({size} bytes) -> {dest} ({dest.stat().st_size} bytes)")
+        PYEOF

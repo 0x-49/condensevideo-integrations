@@ -1,0 +1,10 @@
+name: CondenseVideo
+version: 0.0.1
+schema: v1
+mcpServers:
+  - name: condensevideo
+    command: node
+    args:
+      - /absolute/path/to/condensevideo-integrations/mcp/index.js
+    env:
+      CONDENSEVIDEO_API_KEY: cv_live_...

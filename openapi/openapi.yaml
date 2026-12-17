@@ -1,0 +1,316 @@
+openapi: 3.1.0
+info:
+  title: CondenseVideo API
+  version: 0.2.1
+  description: >
+    Preview-first video compression. Free previews, credits on full
+    compression. 1 credit ~= 1 min 1080p before multipliers.
+    Shapes verified against production 2026-12-13 and re-audited against
+    repo main 372086ec + live probes 2026-12-16 (proof/EDGE-AUDIT-2026-12-16.md).
+    Authenticated happy-path responses were not re-verified with a real key.
+    Credits: ceil(duration_min x resolution-by-height x operation) +
+    round(source_GiB x 4); target_size_mb = 1.45x operation; profile/format/
+    quality do not affect credits. Errors: {error, details?} with HTTP status
+    400/401/402/403/404/405/409/413/422/429/501/502; 429 carries Retry-After.
+    There is no POST /api/jobs (405, Allow: GET) and no /api/estimate-cost,
+    /api/plans, /api/tools, /api/formats or /api/limits (all 404), despite
+    /api-docs/ listing some of them.
+servers:
+  - url: https://condensevideo.com
+security:
+  - bearerAuth: []
+paths:
+  /api/tools/capabilities:
+    get:
+      summary: Formats, codecs, limits, per-tool runtime status (public, no auth)
+      operationId: getCapabilities
+      security: []
+      parameters:
+        - name: slug
+          in: query
+          required: false
+          schema: { type: string, example: compress-mp4 }
+      responses:
+        '200':
+          description: >
+            {capability: {tool_slug, runtime_status, public_status, formats}
+            | null, rules: {formats: {input_extensions, output_formats
+            [mp4, webm, gif, mp3], unsupported_outputs [mov, wav],
+            max_upload_bytes 5368709120, anonymous_max_upload_bytes
+            524288000, free_preview_seconds 10, retention_hours 24}, ...}}
+        '405': { description: 'Method not allowed (Allow: GET)' }
+        '429': { description: 'Rate limit 120/min per IP (Retry-After header)' }
+  /api/uploads/create:
+    post:
+      summary: Create job + signed upload slot (201)
+      operationId: createUpload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filename, content_type, size_bytes]
+              properties:
+                filename: { type: string, example: demo-video.mov }
+                content_type: { type: string, example: video/quicktime }
+                size_bytes: { type: integer, minimum: 1, maximum: 5368709120 }
+                tool_slug: { type: string, default: compress-mp4 }
+                options: { $ref: '#/components/schemas/Options' }
+                secondary_inputs:
+                  type: array
+                  maxItems: 10
+                  items:
+                    type: object
+                    required: [role, filename, content_type, size_bytes]
+                    properties:
+                      role: { type: string, enum: [clip, audio, subtitle, watermark] }
+                      filename: { type: string }
+                      content_type: { type: string }
+                      size_bytes: { type: integer, minimum: 1, maximum: 5368709120 }
+                      index: { type: integer, minimum: 0, description: 'Ignored; server assigns indexes in array order' }
+      responses:
+        '201': { description: '{job: {id, status: awaiting_upload, ...}, upload: {url, method: PUT, headers, expires_seconds}, secondary_uploads: [...]}. PUT bytes with ALL upload.headers (signed Content-Length) before expiry.' }
+        '400': { description: 'Unsupported extension, content_type/extension mismatch, bad size_bytes, >10 secondary inputs' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:create scope' }
+        '413': { description: Over size cap (5 GiB; 500 MiB anonymous; secondary total 5 GiB) }
+        '422': { description: 'Unknown tool, unsupported output_format, missing required secondary input/option' }
+        '429': { description: '3s cooldown, 60/hour rate limit, or anonymous allowance (Retry-After)' }
+        '501': { description: Tool known but not shipped (e.g. split-video, background removal) }
+  /api/uploads/complete:
+    post:
+      summary: Verify uploaded object, store probed metadata + credit estimate
+      operationId: completeUpload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id]
+              properties:
+                job_id: { type: string }
+                metadata:
+                  type: object
+                  properties:
+                    duration_seconds: { type: number }
+                    width: { type: integer }
+                    height: { type: integer }
+      responses:
+        '200': { description: '{job, estimate} — job status uploaded' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:create scope' }
+        '404': { description: Job not found }
+        '409': { description: 'Job not awaiting_upload/upload_failed, or secondary object missing' }
+        '413': { description: 'Actual object larger than declared/cap/anonymous cap (object deleted)' }
+        '422': { description: Secondary upload metadata incomplete }
+        '429': { description: 'Rate limit 60/hour (Retry-After)' }
+  /api/uploads/multipart/create:
+    post:
+      summary: Start/resume multipart upload (gated off by default; 403 unless R2_MULTIPART_ENABLED, 409 below threshold — use single PUT)
+      operationId: createMultipart
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id, size_bytes]
+              properties:
+                job_id: { type: string }
+                size_bytes: { type: integer }
+      responses:
+        '200': { description: 'Resumed: {job_id, upload_id, part_size_bytes, expected_part_count, completed_parts, completed_count, resumed: true}' }
+        '201': { description: 'Created: same shape with resumed: false' }
+        '400': { description: job_id required }
+        '401': { description: Authentication is required }
+        '403': { description: Multipart not enabled / not allowed }
+        '409': { description: Conflict (client falls back to single PUT) }
+  /api/jobs:
+    get:
+      summary: List jobs
+      operationId: listJobs
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 25, minimum: 1, maximum: 100, description: Clamped 1-100 server-side }
+      responses:
+        '200': { description: '{jobs: [...]} newest first' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:read scope' }
+        '405': { description: 'POST is 405 (Allow: GET); creating an upload creates the job' }
+        '429': { description: 'Rate limit 300/min (Retry-After)' }
+  /api/jobs/{id}:
+    get:
+      summary: Job status and savings fields
+      operationId: getJob
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: '{job: {id, status, ...}} — status nested under job: awaiting_upload | uploaded | upload_failed | preview_queued | preview_processing | preview_complete | full_queued | full_processing | complete | failed' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:read scope' }
+        '404': { description: Job not found (also for non-UUID id) }
+  /api/jobs/{id}/start-preview:
+    post:
+      summary: Start free preview (0 credits). target_size_mb excluded.
+      operationId: startPreview
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                options: { $ref: '#/components/schemas/Options' }
+      responses:
+        '202': { description: '{job, runpod, user: {credits}} — poll GET /api/jobs/{id}' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:create scope' }
+        '404': { description: Job not found }
+        '409': { description: 'Job not uploaded/failed (re-preview of preview_complete is 409), or already starting' }
+        '429': { description: '5s cooldown (Retry-After)' }
+        '502': { description: Worker submission failed }
+  /api/jobs/{id}/start-full:
+    post:
+      summary: Start full render (spends credits)
+      operationId: startFull
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                options: { $ref: '#/components/schemas/Options' }
+      responses:
+        '202': { description: '{job, runpod, user: {credits}} — credits reserved; poll GET /api/jobs/{id}' }
+        '401': { description: Authentication is required }
+        '402': { description: Insufficient credits (shortfall body; do not retry until credits added) }
+        '403': { description: 'API key missing jobs:spend scope (default keys lack it), or anonymous user' }
+        '404': { description: Job not found }
+        '409': { description: 'Job not uploaded/preview_complete/failed, or already starting' }
+        '422': { description: Estimated processing time exceeds submit ceiling (no credits held) }
+        '429': { description: '10s cooldown (Retry-After)' }
+        '502': { description: Worker submission failed; reserved credits refunded }
+  /api/jobs/{id}/preview-url:
+    post:
+      summary: Signed preview URL (POST only; GET is 405)
+      operationId: getPreviewUrl
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: '{preview_url, preview_format, expires_seconds, delivery}' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:create scope' }
+        '404': { description: Job not found }
+        '405': { description: 'GET is 405 (Allow: POST)' }
+        '409': { description: Preview not ready (needs preview_complete or complete) }
+        '429': { description: 'Rate limit 120/hour (Retry-After)' }
+  /api/jobs/{id}/download-url:
+    post:
+      summary: Signed final-output download URL (POST only; GET is 405)
+      operationId: getDownloadUrl
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: 'JSON {download_url, expires_seconds, filename, delivery} — fetch download_url for bytes; this endpoint does not return the file' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:download scope (default keys lack it), or anonymous user' }
+        '404': { description: Job not found }
+        '405': { description: 'GET is 405 (Allow: POST)' }
+        '409': { description: Job is not complete yet }
+        '429': { description: 'Rate limit 120/hour (Retry-After)' }
+  /api/jobs/{id}/report:
+    post:
+      summary: Savings report (POST only; GET is 405; response shape unverified)
+      operationId: getReport
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: '{report_url, expires_seconds, filename, delivery, bitrate: {...}}; ?view=bitrate returns the bitrate view inline' }
+        '401': { description: Authentication is required }
+        '403': { description: 'API key missing jobs:create scope' }
+        '404': { description: Job or report object not found }
+        '405': { description: 'GET is 405 (Allow: POST)' }
+        '429': { description: 'Rate limit 120/hour (Retry-After)' }
+  /api/api-health:
+    get:
+      summary: Health check (public; no limits field)
+      operationId: getApiHealth
+      security: []
+      responses:
+        '200': { description: '{ok: true, status: configured}' }
+        '429': { description: 'Rate limit 120/min per IP (Retry-After)' }
+        '503': { description: '{ok: false, status: misconfigured}' }
+  /api/me:
+    get:
+      summary: Current user + credit balance (session only; API keys rejected 403)
+      operationId: getMe
+      responses:
+        '200': { description: '{user: {id, email, credits, credit_breakdown, plan_id, plan_name, ...}}' }
+        '401': { description: Authentication is required }
+        '403': { description: API keys are not accepted for this endpoint }
+  /api/billing/plans:
+    get:
+      summary: Plans (session only; API keys rejected 403 — MCP serves published pricing instead)
+      operationId: getBillingPlans
+      responses:
+        '200': { description: '{plans: [...]}' }
+        '401': { description: Authentication is required }
+        '403': { description: API keys are not accepted for this endpoint }
+  /api/api-keys:
+    get:
+      summary: List API keys (session only; API keys rejected)
+      operationId: listApiKeys
+      responses:
+        '200': { description: '{api_keys: [{id, name, key_prefix, scopes, ...}]}' }
+        '401': { description: Authentication is required }
+        '403': { description: API keys are not accepted for this endpoint }
+    post:
+      summary: Create API key (session only; full key shown once)
+      operationId: createApiKey
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, example: MCP }
+                scopes:
+                  type: array
+                  items: { type: string, enum: [jobs:read, jobs:create, jobs:spend, jobs:download, jobs:delete] }
+                  description: 'Omitted = [jobs:create, jobs:read] only, which cannot start-full or download. For MCP use all of jobs:create, jobs:read, jobs:spend, jobs:download.'
+                expires_in_days: { type: integer, minimum: 1, maximum: 3650 }
+      responses:
+        '201': { description: '{api_key: {id, name, scopes, api_key: cv_live_...}, api_keys: [...]}' }
+        '400': { description: Unknown scope or bad expires_in_days }
+        '401': { description: Authentication is required }
+        '403': { description: API keys are not accepted for this endpoint }
+        '429': { description: '10s cooldown or 10 active keys max (Retry-After)' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 'API key cv_live_... created after login (magic link, Google, or email), sent as Authorization: Bearer. Scopes: GET jobs = jobs:read; POST uploads/start-preview/preview-url/report = jobs:create; start-full = jobs:spend; download-url = jobs:download; delete = jobs:delete. Default keys (create+read) cannot start-full/download. Billing/api-keys/account/me are session-only (API keys 403).'
+  schemas:
+    Options:
+      type: object
+      description: >
+        Codec is chosen via profile; there is no codec field.
+        balanced/small = HEVC, compatible = H.264, av1 = AV1.
+      properties:
+        profile: { type: string, enum: [balanced, small, compatible, av1], default: balanced }
+        output_format: { type: string, enum: [mp4, webm, gif, mp3], default: mp4 }
+        quality_mode: { type: string, enum: [fast, quality], default: quality }
+        target_size_mb: { type: number, exclusiveMinimum: 0, example: 20, description: 'Full render only; any value charges 1.45x operation multiplier' }

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "com.condensevideo/mcp",
+  "description": "Preview-first video compression for agents: free previews, exact size, credits only on full compression.",
+  "version": "0.2.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "condensevideo-mcp",
+      "version": "0.2.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CONDENSEVIDEO_API_KEY",
+          "description": "API key (cv_live_...) from your CondenseVideo account",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

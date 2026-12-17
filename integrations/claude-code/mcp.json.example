@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "condensevideo": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/condensevideo-integrations/mcp/index.js"
+      ],
+      "env": {
+        "CONDENSEVIDEO_API_KEY": "${CONDENSEVIDEO_API_KEY}"
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+id: "custom.condensevideo"
+title: "CondenseVideo"
+description: "Compress videos preview-first through CondenseVideo: estimate credits, run a free preview, then spend credits only on the confirmed full render."
+include_in_prompt: true
+require_auth: true
+aliases: ["condensevideo-mcp", "video compression"]

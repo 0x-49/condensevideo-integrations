@@ -1,0 +1,26 @@
+{
+  "bin": {
+    "condensevideo-mcp": "index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.23.0"
+  },
+  "description": "MCP server for CondenseVideo: preview-first video compression for personal agents. Free previews, credits only on full compression.",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "server.json"
+  ],
+  "name": "condensevideo-mcp",
+  "scripts": {
+    "start": "node index.js",
+    "start:http": "node index.js --http"
+  },
+  "type": "module",
+  "version": "0.2.1",
+  "main": "index.js"
+}

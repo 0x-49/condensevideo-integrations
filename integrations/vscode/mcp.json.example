@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "condensevideo": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/absolute/path/to/condensevideo-integrations/mcp/index.js"
+      ],
+      "env": {
+        "CONDENSEVIDEO_API_KEY": "cv_live_..."
+      }
+    }
+  }
+}
